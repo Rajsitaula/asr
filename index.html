@@ -84,6 +84,7 @@
             </button>
             <strong id="recLabel">Record</strong>
             <span class="sr-only" id="recHint"></span>
+            <button class="link" id="recCancel" type="button" hidden title="Discard this recording (Esc)">Discard</button>
             <div class="meter" aria-hidden="true"><i id="level"></i></div>
           </div>
         </div>
@@ -99,6 +100,7 @@
             <div class="seg" id="liveSeg" role="group" aria-labelledby="liveLabel">
               <button type="button" data-live="off" aria-pressed="true">Off</button>
               <button type="button" data-live="on" aria-pressed="false">On</button>
+              <button type="button" data-live="dictate" aria-pressed="false" title="Finalizes each sentence when you pause and turns the microphone off after silence">Dictate</button>
             </div>
             <span class="tools-label" id="whisperLabel">Whisper</span>
             <div class="seg" id="whisperSeg" role="group" aria-labelledby="whisperLabel">

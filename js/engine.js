@@ -1,5 +1,6 @@
 // Shrota main-thread client: delegates model loading, feature extraction, ONNX WASM inference,
-// stateful 320 ms streaming, and CTC decoding to js/asr-worker.js so the UI thread never stalls.
+// stateful 320 ms streaming, pause-segmented dictation, and CTC decoding to js/asr-worker.js so the
+// UI thread never stalls.
 import { SAMPLE_RATE } from "./features.js";
 
 let sharedWorker = null;
@@ -8,6 +9,9 @@ const pending = new Map();
 const statusListeners = new Map();
 const engines = new Set();
 let streamOwner = null;
+let nextStreamId = 1;
+// Events of a recording that has been stopped, discarded or replaced never reach the new one.
+const isCurrentStream = (msg) => Boolean(streamOwner) && (msg.streamId == null || msg.streamId === streamOwner.streamId);
 
 function makeAbortError(message = "Download cancelled") {
   const err = new Error(message);
@@ -35,9 +39,17 @@ function getWorker() {
         }
       }
     } else if (msg.type === "partial") {
-      streamOwner?.onPartial?.(msg);
+      if (isCurrentStream(msg)) streamOwner.onPartial?.(msg);
     } else if (msg.type === "stream-error") {
-      streamOwner?.onStatus?.("Live captions interrupted. Recovering from recorded audio on Stop.");
+      if (isCurrentStream(msg)) {
+        streamOwner.onStatus?.(
+          msg.streamingMode === "dictation"
+            ? "Recognition stopped. Press Stop to keep the text so far."
+            : "Live captions interrupted. Recovering from recorded audio on Stop."
+        );
+      }
+    } else if (msg.type === "stream-auto-stop") {
+      if (isCurrentStream(msg)) streamOwner.onAutoStop?.(msg);
     } else if (msg.type === "response") {
       const p = pending.get(msg.id);
       if (!p) return;
@@ -176,21 +188,42 @@ export class Shrota {
   }
 
   /** Start a recording session in the worker. Optionally pass a MessagePort from AudioWorklet.
-   *  livePreview=false runs the offline model on completed segments and returns text on stop. */
-  async startStream({ useStreaming = true, livePreview = true, audioPort = null, onPartial = null, onStatus = null, signal = null } = {}) {
+   *  livePreview=false runs the offline model on completed segments and returns text on stop.
+   *
+   *  dictation=true segments the stream at pauses instead: each finished segment is decoded once
+   *  with the offline model (`mode`: "greedy" or "beam") and never revised, onPartial carries the
+   *  finalized text (`stable`) and a preview of the segment still being spoken (`preview`), and
+   *  audio is not kept unless retainAudio is set. onAutoStop({ reason }) fires after
+   *  autoStopSilenceSec of continuous silence ("silence") or maxSessionSec in total
+   *  ("max-duration"); the caller then stops the recording. Pass 0 to switch either limit off. */
+  async startStream({
+    useStreaming = true,
+    livePreview = true,
+    dictation = false,
+    mode = "greedy",
+    autoStopSilenceSec,
+    maxSessionSec,
+    retainAudio = false,
+    audioPort = null,
+    onPartial = null,
+    onStatus = null,
+    onAutoStop = null,
+    signal = null,
+  } = {}) {
     this.assertReady();
     if (streamOwner) throw new Error("Recording already active");
     streamOwner = this;
+    this.streamId = nextStreamId++;
     this.onPartial = onPartial;
     this.onStatus = onStatus;
+    this.onAutoStop = onAutoStop;
+    const payload = { type: "start-stream", tierKey: this.tierKey, streamId: this.streamId, useStreaming, livePreview };
+    if (dictation) Object.assign(payload, { dictation: true, mode, autoStopSilenceSec, maxSessionSec, retainAudio });
     try {
-      return await callWorker(
-        { type: "start-stream", tierKey: this.tierKey, useStreaming, livePreview },
-        { transfer: audioPort ? [audioPort] : [], onStatus, signal }
-      );
+      return await callWorker(payload, { transfer: audioPort ? [audioPort] : [], onStatus, signal });
     } catch (error) {
       if (streamOwner === this) streamOwner = null;
-      this.onPartial = this.onStatus = null;
+      this.onPartial = this.onStatus = this.onAutoStop = null;
       throw error;
     }
   }
@@ -218,7 +251,22 @@ export class Shrota {
     } finally {
       this.stopping = false;
       if (streamOwner === this) streamOwner = null;
-      this.onPartial = this.onStatus = null;
+      this.onPartial = this.onStatus = this.onAutoStop = null;
+    }
+  }
+
+  /** Stop the active recording and discard it. Audio that was not transcribed yet is never decoded. */
+  async cancelStream() {
+    this.assertReady();
+    if (streamOwner !== this || this.stopping) throw new Error("No active recording");
+    this.stopping = true;
+    // Results that are already on their way are dropped from here on.
+    this.onPartial = this.onStatus = this.onAutoStop = null;
+    try {
+      return await callWorker({ type: "cancel-stream" });
+    } finally {
+      this.stopping = false;
+      if (streamOwner === this) streamOwner = null;
     }
   }
 }

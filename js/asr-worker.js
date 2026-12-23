@@ -1,12 +1,14 @@
 // Dedicated ES module Web Worker for Shrota ASR:
 // Hosts ONNX Runtime Web, log-mel feature extraction,
-// stateful 320 ms chunk streaming, off-main-thread sliding-window fallback, CTC decoding, and romanization.
+// stateful 320 ms chunk streaming, off-main-thread sliding-window fallback, pause-segmented dictation,
+// CTC decoding, and romanization.
 import * as ort from "../vendor/ort.wasm.min.mjs";
 import { logMel, StreamingLogMel, SAMPLE_RATE, HOP_LENGTH, N_MELS } from "./features.js";
 import { greedy, beamSearch, beamSearchNBest, piecesToText, postprocessBoundaries } from "./ctc.js";
 import { loadLM, openShrotaCache, buildCacheKey, createAbortError, isAbortError } from "./lm.js";
 import { Romanizer } from "./romanize.js";
 import { createShrotaConformerSession, createShrotaAedSession, preloadShrotaWasm } from "./gguf_session.js";
+import { SegmentingRecognizer, MAX_CHUNK_SAMPLES } from "./recognizer.js";
 
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/";
 // Let ORT choose up to four threads on isolated hosts. GitHub Pages needs one.
@@ -20,6 +22,10 @@ const SUB_SAMPLES = 4 * HOP_LENGTH; // 640 samples = 4 mel frames = 1 encoder fr
 const PART_CONCURRENCY = 4;
 const STATUS_MIN_INTERVAL_MS = 100;
 const STATUS_MIN_BYTES = 1e6;
+// Dictation releases the microphone by itself: after this much continuous silence, and after this
+// long in total. Both can be changed per recording; 0 disables the limit.
+const DICTATION_AUTO_STOP_SILENCE_SEC = 8;
+const DICTATION_MAX_SESSION_SEC = 300;
 
 const tiers = new Map();
 const activeControllers = new Map();
@@ -577,6 +583,7 @@ async function loadTier({ id, tierKey, baseUrl, pageBase, loadLm = false, prefer
     lmPromise: null,
     lmController: null,
     lmStatusListeners: new Set(),
+    jobs: new Set(),
   };
 
   // GGUF-first unified path (serves BOTH offline AND stateful streaming from one file, skipping ORT CDN!)
@@ -657,6 +664,15 @@ async function loadTier({ id, tierKey, baseUrl, pageBase, loadLm = false, prefer
     lmReady: Boolean(tier.lm),
     lmError: tier.lmError ? String(tier.lmError.message || tier.lmError) : null,
   };
+}
+
+// Inference that is still running on a tier. Disposal waits for it, so a session is never
+// released underneath a decode.
+function trackJob(tier, promise) {
+  const settled = promise.then(() => {}, () => {});
+  tier.jobs.add(settled);
+  settled.then(() => tier.jobs.delete(settled));
+  return promise;
 }
 
 async function ensureStreamSession(tier, id) {
@@ -1089,6 +1105,7 @@ async function processStatefulChunk(st, pcm, isFinal) {
       audioSec: st.totalSamples / SAMPLE_RATE,
       chunkMs,
       streamingMode: "stateful",
+      streamId: st.streamId,
     });
   }
 }
@@ -1144,6 +1161,7 @@ async function maybeRunSlidingWindow(st, { force = false } = {}) {
         audioSec: st.totalSamples / SAMPLE_RATE,
         chunkMs,
         streamingMode: "sliding-window",
+        streamId: st.streamId,
       });
     }
   } catch (e) {
@@ -1172,17 +1190,118 @@ async function feedStateful(st, pcm, final) {
   }
 }
 
+// Dictation: the offline model decodes one pause-delimited segment at a time. Text that has been
+// finalized is never revised, and its audio is not kept.
+async function decodeDictation(st, pcm, final) {
+  const d = st.dictation;
+  const tier = st.tier;
+  const t0 = performance.now();
+  let text = "";
+  if (final && d.mode === "beam") {
+    const res = await transcribeTier(tier, pcm, { mode: "beam" });
+    text = res.devanagari;
+    d.modeLabel = res.mode;
+  } else {
+    const { lp, T } = await runOfflineLogp(tier, pcm);
+    if (T) text = greedy(lp, T, tier.V, tier.pieces, { postprocess: true });
+  }
+  const ms = performance.now() - t0;
+  d.computeMs += ms;
+  st.chunkLatenciesMs.push(ms);
+  return text;
+}
+
+function commitDictationSegment(d, text) {
+  d.segments++;
+  d.preview = "";
+  if (!text) return;
+  d.finals.push(text);
+  d.stableText = d.stableText ? `${d.stableText} ${text}` : text;
+  d.stableRom = { standard: rom.standard.text(d.stableText), casual: rom.casual.text(d.stableText) };
+}
+
+function postDictation(st, segmentFinal) {
+  if (st.stopping) return;
+  const d = st.dictation;
+  const deva = d.preview ? (d.stableText ? `${d.stableText} ${d.preview}` : d.preview) : d.stableText;
+  st.lastDeva = deva;
+  self.postMessage({
+    type: "partial",
+    devanagari: deva,
+    romanized: d.preview ? { standard: rom.standard.text(deva), casual: rom.casual.text(deva) } : d.stableRom,
+    stable: { devanagari: d.stableText, romanized: d.stableRom },
+    preview: {
+      devanagari: d.preview,
+      romanized: { standard: rom.standard.text(d.preview), casual: rom.casual.text(d.preview) },
+    },
+    segmentFinal,
+    audioSec: st.totalSamples / SAMPLE_RATE,
+    chunkMs: st.chunkLatenciesMs.at(-1) ?? 0,
+    streamingMode: "dictation",
+    streamId: st.streamId,
+  });
+}
+
+async function feedDictation(st, item) {
+  const d = st.dictation;
+  const pcm = item.pcm;
+  const n = pcm.length;
+  for (let i = 0; i < n; i += MAX_CHUNK_SAMPLES) {
+    if (st.cancelled) return;
+    const end = Math.min(n, i + MAX_CHUNK_SAMPLES);
+    const span = item.gainEnd - item.gainStart;
+    d.recognizer.accept(pcm.subarray(i, end), {
+      gainStart: item.gainStart + (span * i) / n,
+      gainEnd: item.gainStart + (span * end) / n,
+    });
+    // Previews wait whenever recognition is behind the microphone or the user has pressed Stop.
+    const res = await d.recognizer.step({ allowPartial: st.queue.length === 0 && !st.stopping });
+    if (st.cancelled) return;
+    if (res.type === "partial") {
+      if (res.text !== d.preview) {
+        d.preview = res.text;
+        postDictation(st, false);
+      }
+    } else if (res.type === "final") {
+      commitDictationSegment(d, res.text);
+      postDictation(st, true);
+    }
+    if (!d.autoStop && !st.stopping) {
+      const reason =
+        d.autoStopSilenceSamples > 0 && d.recognizer.samplesSinceSpeech >= d.autoStopSilenceSamples
+          ? "silence"
+          : d.maxSessionSamples > 0 && st.totalSamples >= d.maxSessionSamples
+            ? "max-duration"
+            : null;
+      if (reason) {
+        d.autoStop = reason;
+        self.postMessage({ type: "stream-auto-stop", reason, streamId: st.streamId });
+      }
+    }
+  }
+}
+
 async function drainQueue(st) {
   if (st.processing) return;
   st.processing = true;
   try {
     while (st.queue.length > 0) {
       const item = st.queue.shift();
+      if (st.cancelled) continue;
       if (item.pcm && item.pcm.length > 0) {
-        st.recorded.push(item.pcm);
+        if (st.retainAudio) st.recorded.push(item.pcm);
         st.totalSamples += item.pcm.length;
       }
-      if (st.recordOnly) {
+      if (st.dictation) {
+        if (!st.inferenceError) {
+          try {
+            await feedDictation(st, item);
+          } catch (error) {
+            st.inferenceError = String(error?.message || error);
+            self.postMessage({ type: "stream-error", error: st.inferenceError, streamingMode: "dictation", streamId: st.streamId });
+          }
+        }
+      } else if (st.recordOnly) {
         if (!st.stopping && !st.prepared.failed && st.totalSamples - st.prepared.samples > MAX_SEG * SAMPLE_RATE) {
           await prepareRecording(st);
         }
@@ -1192,7 +1311,7 @@ async function drainQueue(st) {
             await feedStateful(st, item.pcm, item.finalChunk);
           } catch (error) {
             st.inferenceError = String(error?.message || error);
-            self.postMessage({ type: "stream-error", error: st.inferenceError });
+            self.postMessage({ type: "stream-error", error: st.inferenceError, streamingMode: "stateful", streamId: st.streamId });
           }
         }
       } else if (!item.finalChunk) {
@@ -1208,7 +1327,8 @@ async function drainQueue(st) {
   }
 }
 
-function enqueueAudioChunk(st, pcm, finalChunk = false) {
+// gainStart/gainEnd: gain the capture path already applied to this chunk (see pcm-worklet.js).
+function enqueueAudioChunk(st, pcm, finalChunk = false, gainStart = 1, gainEnd = gainStart) {
   if (!st || st.finalReceived) return;
   // Receipt and inference completion are separate. Slow inference must never
   // trip the capture timeout once the final packet has arrived.
@@ -1217,28 +1337,60 @@ function enqueueAudioChunk(st, pcm, finalChunk = false) {
     st.finalResolve?.();
   }
   const arr = pcm instanceof Float32Array ? pcm : new Float32Array(pcm || 0);
-  st.queue.push({ pcm: arr, finalChunk: Boolean(finalChunk) });
+  const g0 = Number.isFinite(gainStart) && gainStart > 0 ? gainStart : 1;
+  const g1 = Number.isFinite(gainEnd) && gainEnd > 0 ? gainEnd : g0;
+  st.queue.push({ pcm: arr, finalChunk: Boolean(finalChunk), gainStart: g0, gainEnd: g1 });
   drainQueue(st);
 }
 
-async function startStream({ id, tierKey, useStreaming = true, livePreview = true }, port) {
+async function startStream(
+  {
+    id,
+    tierKey,
+    streamId = id,
+    useStreaming = true,
+    livePreview = true,
+    dictation = false,
+    mode = "greedy",
+    autoStopSilenceSec = DICTATION_AUTO_STOP_SILENCE_SEC,
+    maxSessionSec = DICTATION_MAX_SESSION_SEC,
+    retainAudio = false,
+  },
+  port,
+  signal = null
+) {
   const tier = tiers.get(tierKey);
   if (!tier) throw new Error(`Tier ${tierKey} is not loaded`);
   if (activeStream) throw new Error("Recording already active");
   // Without live captions, use the offline model as each segment becomes final.
-  const recordOnly = livePreview === false;
-  if (!recordOnly && useStreaming !== false && !tier.ggufSession && !tier.streamSession && tier.meta && tier.meta.stream_onnx) {
+  const recordOnly = !dictation && livePreview === false;
+  if (dictation && mode === "beam") {
+    // Fetch the optional decoders before the first word, never in the middle of a sentence.
+    const onStatus = (text) => postStatus(id, text);
+    const loads = [];
+    if (!tier.lm) loads.push(ensureLM(tier, { tierKey, id, onStatus, signal }));
+    if ((tier.meta?.aed_gguf || tier.meta?.aed_onnx) && !tier.aedGgufSession && !tier.aedSession && !tier.aedError) {
+      loads.push(ensureAedSession(tier, onStatus, signal));
+    }
+    await Promise.all(loads);
+  } else if (!dictation && !recordOnly && useStreaming !== false && !tier.ggufSession && !tier.streamSession && tier.meta && tier.meta.stream_onnx) {
     await ensureStreamSession(tier, id);
   }
   if (activeStream) throw new Error("Recording already active");
-  const stateful = Boolean(!recordOnly && (tier.ggufSession || tier.streamSession) && useStreaming !== false);
+  if (!tiers.has(tierKey)) throw new Error(`Tier ${tierKey} is not loaded`);
+  const stateful = Boolean(!dictation && !recordOnly && (tier.ggufSession || tier.streamSession) && useStreaming !== false);
   if (stateful && tier.ggufSession) {
     tier.ggufSession.streamReset();
   }
   const st = {
     tier,
+    streamId,
     stateful,
     recordOnly,
+    dictation: null,
+    // Dictation drops audio as soon as its segment is finalized unless the caller asks to keep it.
+    retainAudio: !dictation || Boolean(retainAudio),
+    cancelled: false,
     prepared: recordOnly ? { parts: [], samples: 0, ms: 0, failed: false } : null,
     buffer: stateful ? new Float32Array(tier.streamCfg.chunk_frames * SUB_SAMPLES) : null,
     used: 0,
@@ -1265,14 +1417,74 @@ async function startStream({ id, tierKey, useStreaming = true, livePreview = tru
     emittedIds: [],
     prevTok: 0,
   };
+  if (dictation) {
+    const seconds = (value, fallback) => (Number.isFinite(value) && value >= 0 ? value : fallback);
+    st.dictation = {
+      recognizer: new SegmentingRecognizer({ decode: (pcm, { final }) => decodeDictation(st, pcm, final) }),
+      // Beam + LM applies to finished segments. Previews are always greedy.
+      mode: mode === "beam" && tier.lm ? "beam" : "greedy",
+      modeLabel: "greedy",
+      finals: [],
+      stableText: "",
+      stableRom: { standard: "", casual: "" },
+      preview: "",
+      segments: 0,
+      computeMs: 0,
+      autoStop: null,
+      autoStopSilenceSamples: Math.round(seconds(autoStopSilenceSec, DICTATION_AUTO_STOP_SILENCE_SEC) * SAMPLE_RATE),
+      maxSessionSamples: Math.round(seconds(maxSessionSec, DICTATION_MAX_SESSION_SEC) * SAMPLE_RATE),
+    };
+  }
   if (port) {
     port.onmessage = (e) => {
       const m = e.data;
-      if (m && m.type === "audio-chunk") enqueueAudioChunk(st, m.pcm, m.finalChunk);
+      if (m && m.type === "audio-chunk") enqueueAudioChunk(st, m.pcm, m.finalChunk, m.gainStart, m.gainEnd);
     };
   }
   activeStream = st;
+  if (dictation) return { streamingMode: "dictation", decoder: st.dictation.mode };
   return { streamingMode: recordOnly ? "record-only" : stateful ? "stateful" : "sliding-window" };
+}
+
+function streamingModeOf(st) {
+  return st.dictation ? "dictation" : st.recordOnly ? "record-only" : st.stateful ? "stateful" : "sliding-window";
+}
+
+function waitForStreamIdle(st) {
+  return (async () => {
+    while (st.processing || st.queue.length > 0) {
+      await new Promise((resolve) => {
+        st.drainResolve = resolve;
+        if (!st.processing && st.queue.length === 0) resolve();
+      });
+    }
+    while (st.evalRunning) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  })();
+}
+
+// Stops the recording and throws away everything that was not returned yet. Nothing buffered is
+// decoded; a decode that is already running finishes and its text is dropped.
+async function cancelStream() {
+  const st = activeStream;
+  if (!st) return { cancelled: false };
+  if (st.stopping) throw new Error("Recording already stopping");
+  st.stopping = true;
+  st.cancelled = true;
+  st.finalReceived = true;
+  if (st.audioPort) {
+    st.audioPort.onmessage = null;
+    st.audioPort.close();
+    st.audioPort = null;
+  }
+  st.queue.length = 0;
+  await waitForStreamIdle(st);
+  st.recorded.length = 0;
+  st.totalSamples = 0;
+  st.dictation?.recognizer.reset();
+  if (activeStream === st) activeStream = null;
+  return { cancelled: true, streamingMode: streamingModeOf(st) };
 }
 
 async function stopStream({ id = null, mode = "beam", finalize = true, waitFlushMs = 5000 }, signal = null) {
@@ -1289,15 +1501,7 @@ async function stopStream({ id = null, mode = "beam", finalize = true, waitFlush
     st.finalResolve = null;
     if (!st.finalReceived) st.audioPort.onmessage = null;
   }
-  while (st.processing || st.queue.length > 0) {
-    await new Promise((resolve) => {
-      st.drainResolve = resolve;
-      if (!st.processing && st.queue.length === 0) resolve();
-    });
-  }
-  while (st.evalRunning) {
-    await new Promise((r) => setTimeout(r, 15));
-  }
+  await waitForStreamIdle(st);
 
   if (st.audioPort) {
     st.audioPort.onmessage = null;
@@ -1305,19 +1509,13 @@ async function stopStream({ id = null, mode = "beam", finalize = true, waitFlush
     st.audioPort = null;
   }
   activeStream = null;
+  if (st.dictation) return finishDictation(st);
   if (!st.finalReceived) throw new Error("Recording incomplete: timed out waiting for final audio");
   if (st.inferenceError && !finalize) throw new Error(st.inferenceError);
 
   const fullWave = concatAll(st.recorded, st.totalSamples);
   const lats = st.chunkLatenciesMs;
-  const stats = {
-    inferenceError: st.inferenceError,
-    chunks: lats.length,
-    avgChunkMs: lats.length ? lats.reduce((a, b) => a + b, 0) / lats.length : 0,
-    maxChunkMs: lats.length ? Math.max(...lats) : 0,
-    droppedFrames: st.droppedFrames,
-    streamingMode: st.recordOnly ? "record-only" : st.stateful ? "stateful" : "sliding-window",
-  };
+  const stats = streamStats(st);
 
   let result = null;
   if (fullWave.length >= SAMPLE_RATE * 0.4) {
@@ -1338,6 +1536,47 @@ async function stopStream({ id = null, mode = "beam", finalize = true, waitFlush
   return { result, pcm: fullWave, stats };
 }
 
+function streamStats(st) {
+  const lats = st.chunkLatenciesMs;
+  return {
+    inferenceError: st.inferenceError,
+    chunks: lats.length,
+    avgChunkMs: lats.length ? lats.reduce((a, b) => a + b, 0) / lats.length : 0,
+    maxChunkMs: lats.length ? Math.max(...lats) : 0,
+    droppedFrames: st.droppedFrames,
+    streamingMode: streamingModeOf(st),
+  };
+}
+
+// The words already finalized are the transcript. Only the segment still open is decoded here,
+// so the wait after Stop does not grow with the length of the dictation.
+async function finishDictation(st) {
+  const d = st.dictation;
+  if (!st.inferenceError) {
+    try {
+      commitDictationSegment(d, (await d.recognizer.finish()).text);
+    } catch (error) {
+      st.inferenceError = String(error?.message || error);
+    }
+  }
+  if (st.inferenceError) d.recognizer.reset();
+  const pcm = st.retainAudio ? concatAll(st.recorded, st.recorded.reduce((n, c) => n + c.length, 0)) : new Float32Array(0);
+  st.recorded.length = 0;
+  return {
+    result: {
+      devanagari: d.stableText,
+      romanized: d.stableRom,
+      ms: d.computeMs,
+      audioSec: st.totalSamples / SAMPLE_RATE,
+      mode: d.modeLabel,
+      lmError: st.tier.lmError ? String(st.tier.lmError.message || st.tier.lmError) : null,
+      segments: d.finals.length,
+    },
+    pcm,
+    stats: { ...streamStats(st), segments: d.segments, autoStop: d.autoStop, finalReceived: st.finalReceived },
+  };
+}
+
 export function clearTiers() {
   tiers.clear();
 }
@@ -1352,7 +1591,7 @@ export async function handleWorkerMessage(e) {
   const msg = e.data;
   if (!msg) return;
   if (msg.type === "audio-chunk") {
-    enqueueAudioChunk(activeStream, msg.pcm, msg.finalChunk);
+    enqueueAudioChunk(activeStream, msg.pcm, msg.finalChunk, msg.gainStart, msg.gainEnd);
     return;
   }
   if (msg.type === "cancel") {
@@ -1376,6 +1615,7 @@ export async function handleWorkerMessage(e) {
         if (activeStream?.tier === tier) throw new Error("Stop recording before disposal");
         tiers.delete(msg.tierKey);
         tier.lmController?.abort();
+        while (tier.jobs.size) await Promise.all([...tier.jobs]);
         tier.ggufSession?.release();
         tier.aedGgufSession?.release();
         await Promise.all([tier.session?.release(), tier.streamSession?.release(), tier.aedSession?.release()]);
@@ -1407,18 +1647,24 @@ export async function handleWorkerMessage(e) {
       const tier = tiers.get(msg.tierKey);
       if (!tier) throw new Error(`Tier ${msg.tierKey} is not loaded`);
       const wave = msg.wave instanceof Float32Array ? msg.wave : new Float32Array(msg.wave);
-      const res = await transcribeTier(tier, wave, msg.opts || {}, (text) => postStatus(id, text), controller.signal);
+      const res = await trackJob(
+        tier,
+        transcribeTier(tier, wave, msg.opts || {}, (text) => postStatus(id, text), controller.signal)
+      );
       self.postMessage({ type: "response", id, ok: true, data: res });
     } else if (type === "start-stream") {
       const port = e.ports && e.ports[0] ? e.ports[0] : null;
-      const res = await startStream(msg, port);
+      const res = await startStream(msg, port, controller.signal);
       self.postMessage({ type: "response", id, ok: true, data: res });
     } else if (type === "stop-stream") {
       const res = await stopStream(msg, controller.signal);
       const transfer = res.pcm && res.pcm.buffer ? [res.pcm.buffer] : [];
       self.postMessage({ type: "response", id, ok: true, data: res }, transfer);
+    } else if (type === "cancel-stream") {
+      const res = await cancelStream();
+      self.postMessage({ type: "response", id, ok: true, data: res });
     } else if (type === "flush-sliding-window") {
-      if (activeStream && !activeStream.stateful) {
+      if (activeStream && !activeStream.stateful && !activeStream.dictation) {
         while (activeStream.evalRunning) {
           await new Promise((r) => setTimeout(r, 15));
         }

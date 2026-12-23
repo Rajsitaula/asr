@@ -1,6 +1,7 @@
 // AudioWorkletProcessor that resamples microphone audio to 16 kHz mono, optionally applies
 // whisper-safe soft-knee adaptive gain, and posts transferable 320 ms (5120-sample) Float32Array
-// chunks directly to the ASR Web Worker.
+// chunks directly to the ASR Web Worker. Each chunk carries the gain that was applied to it
+// (gainStart to gainEnd, ramped linearly), so speech detection can still see the original level.
 const TARGET_SR = 16000;
 const CHUNK_SAMPLES = 5120; // 320 ms at 16 kHz (8 encoder frames x 4x subsample x 160 hop)
 const AGC_TARGET_RMS = 0.199526; // -14 dBFS
@@ -30,6 +31,8 @@ class PcmChunkProcessor extends AudioWorkletProcessor {
     this.buf = new Float32Array(this.chunkSamples);
     this.offset = 0;
     this.agcGain = 1.0;
+    this.gainStart = 1.0;
+    this.gainEnd = 1.0;
     this.workerPort = null;
     this.pending = [];
     this.stopped = false;
@@ -47,13 +50,14 @@ class PcmChunkProcessor extends AudioWorkletProcessor {
         this.stopped = true;
         const tail = this.offset > 0 ? this._applyAgc(this.buf.slice(0, this.offset)) : new Float32Array(0);
         this.offset = 0;
-        this._post({ type: "audio-chunk", pcm: tail, finalChunk: true });
+        this._post({ type: "audio-chunk", pcm: tail, finalChunk: true, gainStart: this.gainStart, gainEnd: this.gainEnd });
         this.port.postMessage({ type: "flushed" });
       }
     };
   }
 
   _applyAgc(pcm) {
+    this.gainStart = this.gainEnd = 1.0;
     if (!this.whisperBoost || !pcm.length) return pcm;
     let sumSq = 0;
     for (let i = 0; i < pcm.length; i++) sumSq += pcm[i] * pcm[i];
@@ -70,6 +74,8 @@ class PcmChunkProcessor extends AudioWorkletProcessor {
     const prev = this.agcGain;
     const next = prev + coeff * (desired - prev);
     this.agcGain = next;
+    this.gainStart = prev;
+    this.gainEnd = next;
 
     const invN = pcm.length > 1 ? 1 / (pcm.length - 1) : 0;
     for (let i = 0; i < pcm.length; i++) {
@@ -91,7 +97,7 @@ class PcmChunkProcessor extends AudioWorkletProcessor {
     const out = this._applyAgc(this.buf);
     this.buf = new Float32Array(this.chunkSamples);
     this.offset = 0;
-    this._post({ type: "audio-chunk", pcm: out, finalChunk: false });
+    this._post({ type: "audio-chunk", pcm: out, finalChunk: false, gainStart: this.gainStart, gainEnd: this.gainEnd });
   }
 
   process(inputs) {

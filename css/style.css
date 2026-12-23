@@ -183,6 +183,7 @@ h2 { display: flex; align-items: baseline; gap: 12px; font-size: clamp(20px, 2.6
   font-family: var(--mono); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
 }
 .text { padding: 14px 12px; min-height: 96px; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; white-space: pre-wrap; }
+.text .pending { color: var(--muted); }
 .deva { font-family: var(--deva); font-size: 20px; line-height: 1.75; }
 #player { width: calc(100% - 24px); height: 34px; margin: 10px 12px; }
 

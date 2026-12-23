@@ -42,6 +42,28 @@ The local server enables cross-origin isolation so ONNX Runtime can use up to fo
 
 With live captions off, the worker starts processing completed segments while you record. For recordings longer than 22 seconds, this reduces the wait after Stop. The reported compute time includes that background work.
 
+## Capture modes
+
+The **Captions** switch chooses how a recording is turned into text.
+
+| Captions | While you speak | Final text |
+|---|---|---|
+| **Off** *(default)* | Nothing is shown | The whole recording is decoded offline when you press Stop |
+| **On** | Live captions from the 320 ms streaming graph | The whole recording is decoded offline again when you press Stop |
+| **Dictate** | The sentence being spoken is previewed in grey; finished sentences turn solid | Each sentence is decoded offline once, as soon as you pause, and is never changed afterwards |
+
+Dictate is meant for long, hands-free dictation:
+
+- A pause of 0.7 s ends a sentence. Speech that runs 12 s without a pause is split at its quietest recent point.
+- Silence, clicks and other sounds shorter than 160 ms never reach the model.
+- Finished audio is dropped at once, so memory stays the same however long you talk. For the same reason there is no playback of a dictation.
+- The microphone turns itself off after 8 s of continuous silence or 5 minutes in total, keeping the text so far.
+- Greedy or Beam + LM applies to finished sentences. Previews are always greedy.
+
+In every mode, **Discard** (or <kbd>Esc</kbd>) stops the recording, releases the microphone and throws the audio away without transcribing it.
+
+On the nine bundled sample clips, Dictate produces exactly the same text as decoding each whole clip offline (`node tools/bench_dictation.mjs`). The segmenting logic in `js/recognizer.js` is a port of the recognizer that [Project Akshar](https://github.com/Rajsitaula/akshar) uses for on-device Nepali voice typing on Android, and both are held to the same test cases.
+
 ## Tests
 
 ```bash
@@ -56,6 +78,7 @@ python3 -m unittest discover -s tests
 |---|---|
 | `index.html`, `css/`, `js/app.js` | Web app UI and model selector |
 | `js/asr-worker.js`, `js/engine.js`, `js/pcm-worklet.js` | Off-main-thread ONNX WASM inference, 320 ms streaming, and audio capture |
+| `js/recognizer.js` | Pause-based segmentation for Dictate: speech detection, sentence endpoints, bounded audio buffer |
 | `js/ctc.js`, `js/lm.js`, `js/features.js`, `js/boundary.js`, `js/romanize.js` | Prefix beam decoder, 3-gram LM, log-mel features, boundary rules, and romanization |
 | `model_tiny_v8/`, `model_tiny_v85/` | Shipped INT8 ONNX models (Tiny v9 & Tiny v8.5), tokenizers, CMVN, and shared 3-gram LM |
 | `samples/`, `benchmarks.json`, `tiers.json` | Held-out demo clips and schema-validated benchmark/model manifests |

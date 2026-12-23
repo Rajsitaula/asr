@@ -13,6 +13,7 @@ const MODELS = {
   model_tiny_v85: { label: "Shrota Tiny v8.5 (27.7M)", dir: "https://huggingface.co/NikitHamal/shrota-tiny-v8.5/resolve/main" },
 };
 const MAX_BYTES = 200 * 1024 * 1024;
+const LIVE_MODES = ["off", "on", "dictate"];
 const DATASETS = { test_fleurs: "FLEURS", test_slr54: "OpenSLR54", test_cv17: "Common Voice 17", test_iv: "IndicVoices" };
 
 const store = {
@@ -29,7 +30,8 @@ const state = {
   mode: store.get("decoder", "greedy") === "beam" ? "beam" : "greedy",
   style: store.get("style", "standard") === "casual" ? "casual" : "standard",
   // Live captions are opt-in. By default the offline transcript appears on stop.
-  live: store.get("live", "off") === "on",
+  // "dictate" finalizes each sentence at a pause and releases the microphone after silence.
+  liveMode: LIVE_MODES.includes(store.get("live", "off")) ? store.get("live", "off") : "off",
   whisper: store.get("whisper", "on") !== "off",
   last: null,
   playerUrl: null,
@@ -120,11 +122,17 @@ function paintModel() {
     : state.loading
       ? "Loading model…"
       : ready
-        ? (state.live ? "Tap to start · live captions on" : "Tap to start · transcribed when you stop")
-        : (state.live ? "Tap to start · auto-loads model, live captions on" : "Tap to start · auto-loads model, transcribed when you stop");
+        ? `Tap to start · ${recHintFor(state.liveMode)}`
+        : `Tap to start · auto-loads model, ${recHintFor(state.liveMode)}`;
+  const discard = $("#recCancel");
+  if (discard) discard.hidden = !state.recording || Boolean(state.recording.stopping);
   $("#progress").hidden = !downloading;
   const foot = $("#foot");
   if (foot && MODELS[state.model]) foot.textContent = `${MODELS[state.model].label} · int8 · runs in your browser`;
+}
+function recHintFor(liveMode) {
+  if (liveMode === "dictate") return "each sentence is finalized when you pause, stops after silence";
+  return liveMode === "on" ? "live captions on" : "transcribed when you stop";
 }
 function onLoadStatus(text) {
   setStatus(text);
@@ -259,10 +267,12 @@ function showResult(result, url) {
       `${sec.toFixed(2)}s compute`,
       sec > 0 ? `${(audio / sec).toFixed(0)}× realtime` : null,
       result.mode,
+      result.segments > 1 ? `${result.segments} segments` : null,
       result.boostDb ? `+${result.boostDb} dB whisper boost` : null,
     ].filter(Boolean).map((t) => el("span", { text: t })),
   );
   if (url) setPlayer(url);
+  else clearPlayer();
   $("#result").scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 function updateSamplesInPlace() {
@@ -283,6 +293,27 @@ function setPlayer(url) {
   state.playerUrl = url;
   player.src = url;
   player.hidden = false;
+}
+// Dictation keeps no audio, so there is nothing to play back.
+function clearPlayer() {
+  const player = $("#player");
+  if (state.playerUrl) URL.revokeObjectURL(state.playerUrl);
+  state.playerUrl = null;
+  player.removeAttribute?.("src");
+  player.hidden = true;
+}
+// Finalized text in the normal colour, the segment still being spoken muted after it.
+function paintDictation(e) {
+  const parts = (stable, preview) => {
+    const nodes = [];
+    if (stable) nodes.push(stable);
+    if (preview) nodes.push(el("span", { class: "pending", text: stable ? ` ${preview}` : preview }));
+    return nodes;
+  };
+  const deva = parts(e.stable.devanagari, e.preview.devanagari);
+  if (deva.length) $("#deva").replaceChildren(...deva);
+  else $("#deva").textContent = "Listening…";
+  $("#rom").replaceChildren(...parts(e.stable.romanized?.[state.style] || "", e.preview.romanized?.[state.style] || ""));
 }
 async function transcribe(wave, file) {
   try {
@@ -340,6 +371,13 @@ async function toggleRecording() {
       try { await loadModel(); } catch { return; }
     }
     const engine = state.asr;
+    const liveMode = state.liveMode;
+    const live = liveMode !== "off";
+    const dictate = liveMode === "dictate";
+    // Fetch the language model before the microphone opens, never in the middle of a sentence.
+    if (dictate && state.mode === "beam" && !engine.lm) {
+      try { await loadLanguageModel(); } catch { return; }
+    }
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: !state.whisper, autoGainControl: true, channelCount: 1 } });
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     await ctx.resume();
@@ -380,23 +418,36 @@ async function toggleRecording() {
       paintModel();
     };
     const formatLiveMode = (mode) =>
-      mode === "record-only" ? "recording" : mode === "stateful" ? "live · stateful 320ms" : "live · stitched preview";
-    const live = state.live;
-    let activeMode = live ? "sliding-window" : "record-only";
+      mode === "record-only" ? "recording"
+        : mode === "dictation" ? "dictation · finalized at pauses"
+          : mode === "stateful" ? "live · stateful 320ms" : "live · stitched preview";
+    let activeMode = dictate ? "dictation" : live ? "sliding-window" : "record-only";
     const recStart = performance.now();
     let lastTimer = 0;
     btn.disabled = true;
     const startInfo = await engine.startStream({
-      useStreaming: live,
+      useStreaming: live && !dictate,
       livePreview: live,
+      dictation: dictate,
+      mode: state.mode,
       audioPort: channel.port2,
       onStatus: onLoadStatus,
+      // The worker asks for the microphone to be released; the words so far are kept.
+      onAutoStop: ({ reason }) => {
+        if (stopping) return;
+        toast(reason === "silence" ? "No speech for a while. Microphone turned off." : "Dictation time limit reached. Microphone turned off.");
+        void state.recording?.stop();
+      },
       onPartial: (e) => {
         if (stopping) return;
         const mode = e.streamingMode || activeMode;
         activeMode = mode;
         $("#result").hidden = false;
         state.last = e;
+        if (mode === "dictation" && e.stable && e.preview) {
+          paintDictation(e);
+          return;
+        }
         $("#deva").textContent = e.devanagari || "Listening…";
         paintRoman();
         $("#stats").replaceChildren(
@@ -411,12 +462,14 @@ async function toggleRecording() {
     setStatus(
       activeMode === "record-only"
         ? "Recording… press Stop and the full clip will be transcribed."
-        : activeMode === "stateful" ? "Listening (stateful 320 ms)…" : "Listening (stitched live preview)…"
+        : activeMode === "dictation"
+          ? "Dictating… pause to finalize a sentence. The microphone turns off after a few seconds of silence."
+          : activeMode === "stateful" ? "Listening (stateful 320 ms)…" : "Listening (stitched live preview)…"
     );
     $("#result").hidden = false;
-    if (activeMode === "record-only") {
+    if (activeMode === "record-only" || activeMode === "dictation") {
       state.last = null;
-      $("#deva").textContent = "Recording… the transcript appears when you stop.";
+      $("#deva").textContent = activeMode === "dictation" ? "Listening…" : "Recording… the transcript appears when you stop.";
       $("#rom").textContent = "";
     }
     $("#stats").replaceChildren(el("span", { text: formatLiveMode(activeMode) }), el("span", { text: "0.0s" }));
@@ -425,7 +478,7 @@ async function toggleRecording() {
       analyser.getByteTimeDomainData(buf);
       $("#level").style.width = `${meterPercentFromByteTimeDomain(buf).toFixed(1)}%`;
       const now = performance.now();
-      if (activeMode === "record-only" && !stopping && now - lastTimer > 250) {
+      if ((activeMode === "record-only" || activeMode === "dictation") && !stopping && now - lastTimer > 250) {
         lastTimer = now;
         $("#stats").replaceChildren(
           el("span", { text: formatLiveMode(activeMode) }),
@@ -443,21 +496,42 @@ async function toggleRecording() {
         $("#result").hidden = true;
         finish();
       },
+      // Discard: release the microphone at once and never decode what was not transcribed yet.
+      async cancel() {
+        if (stopping) return;
+        stopping = true;
+        btn.disabled = true;
+        cleanup();
+        try {
+          await engine.cancelStream();
+        } catch (error) {
+          console.error(error);
+        }
+        state.last = null;
+        $("#result").hidden = true;
+        toast("Recording discarded.");
+        finish();
+      },
       async stop() {
         if (stopping) return;
         stopping = true;
         btn.disabled = true;
+        $("#recCancel").hidden = true;
         setStatus(activeMode === "record-only" ? "Transcribing your recording…" : "Finishing transcript…");
         if (activeMode === "record-only") $("#deva").textContent = "Transcribing…";
         try {
           releaseTimer = setTimeout(cleanup, 5000);
           worklet.port.postMessage({ type: "flush" });
           const { result, pcm, stats } = await engine.stopStream({ mode: state.mode, finalize: true, onStatus: onLoadStatus });
-          if (stats?.inferenceError) toast("Live captions interrupted. Recovered transcript from recorded audio.");
-          if (!result || pcm.length < 6400) {
+          if (stats?.inferenceError) {
+            toast(activeMode === "dictation"
+              ? "Recognition stopped early. The text up to that point was kept."
+              : "Live captions interrupted. Recovered transcript from recorded audio.");
+          }
+          if (!result || (activeMode !== "dictation" && pcm.length < 6400)) {
             $("#result").hidden = true;
             toast("That was too short. Try at least one second of speech.");
-          } else showResult(result, URL.createObjectURL(toWav(pcm)));
+          } else showResult(result, pcm.length ? URL.createObjectURL(toWav(pcm)) : null);
         } catch (error) {
           console.error(error);
           state.last = null;
@@ -687,15 +761,16 @@ drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " "
 drop.addEventListener("drop", (e) => void fromFile(e.dataTransfer.files[0]));
 $$("#decoderSeg button").forEach((b) => b.addEventListener("click", () => { state.mode = b.dataset.mode; syncDecoder({ triggerLm: true }); }));
 function syncLive() {
-  store.set("live", state.live ? "on" : "off");
-  setPressed($$("#liveSeg button"), (b) => (b.dataset.live === "on") === state.live);
+  store.set("live", state.liveMode);
+  setPressed($$("#liveSeg button"), (b) => b.dataset.live === state.liveMode);
   paintModel();
 }
 $$("#liveSeg button").forEach((b) => b.addEventListener("click", () => {
   if (state.recording) return toast("Stop the current recording first.");
-  state.live = b.dataset.live === "on";
+  state.liveMode = LIVE_MODES.includes(b.dataset.live) ? b.dataset.live : "off";
   syncLive();
 }));
+$("#recCancel")?.addEventListener("click", () => void state.recording?.cancel());
 syncLive();
 function syncWhisper() {
   store.set("whisper", state.whisper ? "on" : "off");
@@ -731,6 +806,11 @@ document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented) return;
   if (e.key === "Escape" && (state.loading || state.lmLoading)) {
     cancelDownload();
+    return;
+  }
+  if (e.key === "Escape" && state.recording && !state.recording.stopping) {
+    e.preventDefault();
+    void state.recording.cancel();
     return;
   }
   if (e.code === "Space" && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
